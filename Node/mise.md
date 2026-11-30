@@ -19,6 +19,72 @@ node -v
 - `mise use -g` 写入用户级配置，作为没有项目版本文件时的默认 Node。
 - 卸掉某一版本：`mise uninstall node@16.20.2`。正在作为全局默认的版本，先 `mise use -g` 指到别的版本再卸。
 
+# 升级 Node
+
+如果全局配置固定了完整版本号，可以在 `C:\Users\zheyi\.config\mise\config.toml` 的 `[tools]` 中改用 `node = "22"`，将升级范围限定在 22.x。在没有项目版本覆盖的目录执行 `mise ls node`，确认 `Source` 指向全局配置、`Requested` 是 `22`。
+
+先预览，确认待安装版本属于 22.x、待移除版本符合预期，再正式执行。
+
+```powershell
+mise upgrade --prune node --dry-run
+mise upgrade --prune node
+mise ls node
+node -v
+```
+
+`--prune` 会尝试立即清理本次升级替换的版本。同一大版本内升级时省略 `--bump`，因为该参数允许跨出配置的版本范围。mise `2026.9.5` 中，`mise upgrade --bump --prune node@22 --dry-run` 实测选中了 26.x。该版本的 `upgrade` 也会拒绝 `--global`，支持情况以本机 `mise upgrade --help` 为准。 [mise upgrade 文档](https://mise.jdx.dev/cli/upgrade.html)
+
+## Windows 上旧版本卸载失败
+
+看到 `failed to uninstall old version` 时，先用 `node -v` 看当前目录启动的版本，再用 `mise ls node` 看旧版本是否仍在。实测 `22.23.3 → 22.23.5` 时，新版本已生效，升级前启动的进程仍在使用旧版 `node.exe`，导致旧目录无法删除。
+
+按报错里的目录筛选 `ExecutablePath`，从 `CommandLine` 判断进程用途。
+
+```powershell
+Get-CimInstance Win32_Process |
+    Where-Object { $_.ExecutablePath -like '*\mise\installs\node\22.23.3\*' } |
+    Select-Object ProcessId, ParentProcessId, CreationDate, ExecutablePath, CommandLine |
+    Format-List
+```
+
+按可执行文件路径查不到进程时，可用 Process Explorer 搜索旧目录的文件句柄。 [Process Explorer](https://learn.microsoft.com/en-us/sysinternals/downloads/process-explorer)
+
+要查是谁启动了目标进程，把下面的 `18008` 换成刚查到的 `ProcessId`。脚本只读取进程信息，按目标进程、父进程、上一级父进程的顺序输出。
+
+```powershell
+$targetProcessId = 18008
+$process = Get-CimInstance Win32_Process -Filter "ProcessId=$targetProcessId"
+
+while ($process) {
+    $process |
+        Select-Object Name, ProcessId, ParentProcessId, CreationDate, ExecutablePath, CommandLine |
+        Format-List
+
+    if ($process.ParentProcessId -eq 0) {
+        break
+    }
+
+    $parentProcess = Get-CimInstance Win32_Process -Filter "ProcessId=$($process.ParentProcessId)"
+    if (-not $parentProcess -or $parentProcess.CreationDate -gt $process.CreationDate) {
+        break
+    }
+
+    $process = $parentProcess
+}
+```
+
+脚本沿 `ParentProcessId` 向上查找。父进程已退出时，查询会在那一层停止。如果查到的父进程比子进程晚创建，该 PID 可能已被复用，脚本也会停止。 [Win32_Process](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-process)
+
+本次进程链是 `Cursor.exe → mise 的 node shim → mise x → 旧版 node.exe`。命令行显示它在运行 Playwright `test-server`，已安装的 `ms-playwright.playwright` 扩展是最可能的启动来源。测试发现也可能启动这个服务。 [Playwright 扩展源码](https://github.com/microsoft/playwright-vscode/blob/main/src/playwrightTestServer.ts)
+
+退出占用进程所属的应用，确认项目已无需旧版后，在独立 PowerShell 中卸载指定版本并检查结果。
+
+```powershell
+mise uninstall node@22.23.3
+mise ls node
+node -v
+```
+
 # 项目版本文件
 
 mise 自己的配置是项目里的 `mise.toml`，默认就会读：
